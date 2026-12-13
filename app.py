@@ -83,7 +83,12 @@ def initialize():
         questions[key] = q
         owners[key] = staff
         labels[key] = f"{name}  ·  {staff or '—'}  ·  {q['org']}  ·  {key}"
-    S.update(base=base, questions=questions, labels=labels, owners=owners,
+    riders = {}
+    for key, staff in owners.items():
+        org = questions[key]["org"]
+        if staff:
+            riders.setdefault((org, names[org, staff]), {}).setdefault(staff, []).append(key)
+    S.update(names=names, riders=riders, base=base, questions=questions, labels=labels, owners=owners,
              selected=NORMAL, generation=0, revocation=None, asked=None,
              gates={(r["org"], r["id"]): r["gate"] for r in mira.read(PILOT, "dispatch")})
 
@@ -150,6 +155,60 @@ def show_transport(q, result):
             st.text(f"Sheet gate   {gates[0]}     •     Marshal gate   {gates[1] if gates[1] is not None else '—'}")
 
 
+def compare_riders():
+    groups = sorted(group for group, riders in S.riders.items() if len(riders) > 1)
+    preferred = ("TW", "Mira Sen")
+    labels = {g: f"{g[1]} · {g[0]} · {len(S.riders[g])} riders" for g in groups}
+    group = st.selectbox("Shared employee name", groups,
+                         index=groups.index(preferred) if preferred in groups else 0,
+                         format_func=labels.get)
+    riders = S.riders[group]
+    st.info("Names only filter this list. Chief checks the trusted login, organisation and "
+            "alias history separately for each employee. Personal notes stay hidden here.")
+    ids = sorted(riders, key=lambda staff: (-len(riders[staff]), staff))
+    left, right, time_col = st.columns(3)
+    first = left.selectbox("Employee A", ids)
+    second = right.selectbox("Employee B", [staff for staff in ids if staff != first])
+    clock = time_col.time_input("Same time · IST", datetime.strptime("09:00", "%H:%M").time(), step=60)
+    at = datetime.combine(datetime.fromisoformat(mira.SERVICE_DAY).date(), clock, IST)
+    for col, staff in zip(st.columns(2), [first, second]):
+        with col:
+            st.subheader(f"{group[1]} · {staff}")
+            records = [S.questions[k] for k in riders[staff]]
+            exact = [q for q in records if mira.parse_timestamp(q["at"]) == at]
+            choices = exact or records
+            if len({mira.normalize_email(q["login"]) for q in choices}) != 1:
+                st.warning("Multiple trusted logins. Choose a question in Structured mode.")
+                continue
+            q = dict(choices[0], at=at.isoformat(timespec="minutes"))
+            banner(q)
+            if not exact:
+                st.caption("Exploratory time using the original trusted login")
+            result = mira.answer(q, S.base)
+            if (result["identity"] or {}).get("staff") != staff:
+                st.warning("The login does not verify this employee at that time.")
+                continue
+            show_transport(q, result)
+
+
+def check_shared_name(text):
+    # A name in a follow-up must never silently select the preceding rider.
+    words = set(re.findall(r"\w+", text.casefold()))
+    matches, full = set(), set()
+    for (org, name), riders in S.riders.items():
+        parts = name.casefold().split()
+        if parts[0] in words:
+            matches.update((org, staff) for staff in riders)
+            if words.issuperset(parts):
+                full.update((org, staff) for staff in riders)
+    matches = full or matches
+    if matches:
+        ids = gemini.IDENTIFIER.findall(text)
+        if len(ids) != 1 or sum(staff == ids[0].upper() for _, staff in matches) != 1:
+            raise gemini.QueryError("A name alone cannot verify a rider. Use Compare riders to "
+                                    "find the correct staff ID, then enter the ID and time.")
+
+
 def natural_query():
     st.caption("Gemini receives your question and approved response options. Keep personal data and secrets out of the prompt.")
     if not gemini.configured():
@@ -170,6 +229,7 @@ def natural_query():
         S.pop("conversation", None)
         S.pop("interpretation", None)
         try:
+            check_shared_name(text)
             with st.spinner("Interpreting and verifying…"):
                 parsed = gemini.interpret(text, previous)
                 _, result = gemini.verify(parsed, S.questions, S.owners, S.base)
@@ -194,7 +254,7 @@ def natural_query():
     if warning:
         st.warning(warning + " Showing the verified backend result.")
     else:
-        st.success("Gemini responded · Verified by MIRA")
+        st.success("Gemini responded · Verified by Chief")
         st.text(sentence)
     banner(q)
     show_transport(q, result)
@@ -204,16 +264,26 @@ def natural_query():
 
 def ask():
     st.title("Where is my shuttle?")
-    mode = st.radio("Query mode", ["Structured", "Natural language"], horizontal=True)
+    mode = st.radio("Query mode", ["Structured", "Compare riders", "Natural language"], horizontal=True)
+    if mode == "Compare riders":
+        compare_riders()
+        return
     if mode == "Natural language":
         natural_query()
         return
-    st.write("Choose a trusted pilot question and check the rider’s assignment at a specific time.")
+    st.write("Search by staff ID or name. Try **Compare riders** to see why two employees named Mira Sen can have different gates.")
     with st.container(border=True):
         left, right = st.columns([3, 1])
         key = left.selectbox("Employee and question", list(S.questions), index=list(S.questions).index(S.selected),
                              format_func=S.labels.get, key="employee")
         S.selected = key
+        staff = S.owners[key]
+        if staff:
+            org = S.questions[key]["org"]
+            name = S.names[org, staff]
+            count = len(S.riders.get((org, name), {}))
+            if count > 1:
+                st.caption(f"{count} riders share this name in {org}. Check that {staff} is the intended employee.")
         original = S.questions[key]
         instant = mira.parse_timestamp(original["at"]).astimezone(IST)
         clock = right.time_input("Query time · IST", instant.time(), step=60, key="clock_"+key)
@@ -223,7 +293,7 @@ def ask():
         banner(q)
         if at != instant:
             st.caption("Exploratory time · Original question at " + instant.strftime("%H:%M IST"))
-        if st.button("Ask Mira", type="primary", width="stretch"):
+        if st.button("Check assignment", type="primary", width="stretch"):
             S.asked = (key, q["at"])
     if S.asked != (key, q["at"]):
         return
@@ -372,20 +442,20 @@ def performance():
 
 def main():
     gemini.load_config(ROOT / ".env")
-    st.set_page_config(page_title="MIRA · Intelligent Employee Transport Assistant", layout="wide")
+    st.set_page_config(page_title="Chief · Intelligent Employee Transport Assistant", layout="wide")
     st.markdown(STYLE, unsafe_allow_html=True)
     initialize()
-    pages = {"Ask Mira": ask, "Live Operations": operations,
+    pages = {"Ask Chief": ask, "Live Operations": operations,
              "Privacy & Notes": privacy, "Performance & Evidence": performance}
     with st.sidebar:
-        st.markdown('<div class="brand">MIRA</div>', unsafe_allow_html=True)
+        st.markdown('<div class="brand">Chief</div>', unsafe_allow_html=True)
         st.caption("Intelligent Employee Transport Assistant")
         st.divider()
         page = st.radio("Workspace", list(pages), label_visibility="collapsed", key="page")
         st.divider()
         st.button("Reset Demo", on_click=reset)
         st.caption("Starts a new simulation. Restores original fictional records, including revoked notes.")
-    st.markdown('<div class="eyebrow">Mira &nbsp; / &nbsp; Pilot · 1,000 employees &nbsp; / &nbsp; Local simulation</div>',
+    st.markdown('<div class="eyebrow">Chief &nbsp; / &nbsp; Pilot · 1,000 employees &nbsp; / &nbsp; Local simulation</div>',
                 unsafe_allow_html=True)
     pages[page]()
 
